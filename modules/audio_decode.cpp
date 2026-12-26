@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -53,117 +54,284 @@ namespace minitts::server {
 namespace {
 
 using engine::io::json::Value;
+using engine::runtime::InvalidRequestError;
 
-enum class EncodedAudioFormat {
+constexpr const char * reject_unsupported_env = "AUDIOCPP_AUDIO_DECODE_REJECT_UNSUPPORTED_FORMATS";
+constexpr size_t sniff_prefix_bytes = 4096;
+constexpr std::string_view whitespace = " \t\r\n";
+
+std::string_view trim(std::string_view text) {
+    while (!text.empty() && whitespace.find(text.front()) != std::string_view::npos) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && whitespace.find(text.back()) != std::string_view::npos) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+bool parse_reject_unsupported_env() {
+    const char * raw = std::getenv(reject_unsupported_env);
+    if (raw == nullptr) {
+        return false;
+    }
+    const std::string lowered = frontends::lower_ascii(raw);
+    const auto value = trim(lowered);
+    if (value == "1" || value == "true" || value == "yes" || value == "on") {
+        return true;
+    }
+    if (value.empty() || value == "0" || value == "false" || value == "no" || value == "off") {
+        return false;
+    }
+    throw std::runtime_error(
+        std::string(reject_unsupported_env) + ": invalid boolean value '" + raw +
+        "'; expected one of 1, true, yes, on, 0, false, no, off");
+}
+
+enum class AudioInputFormat {
     Unknown,
+    Wav,
     Mp3,
     Flac,
     OggOpus,
     WebmOpus,
+    OggVorbis,
+    OggOther,
+    Matroska,
+    Mp4,
+    AacAdts,
+    Aiff,
+    Caff,
+    Amr,
 };
+
+bool is_decodable(AudioInputFormat format) {
+    switch (format) {
+        case AudioInputFormat::Mp3:
+        case AudioInputFormat::Flac:
+        case AudioInputFormat::OggOpus:
+        case AudioInputFormat::WebmOpus:
+            return true;
+        default:
+            return false;
+    }
+}
 
 std::string lower_extension(const std::filesystem::path & path) {
     return frontends::lower_ascii(path.extension().string());
 }
 
-EncodedAudioFormat format_from_extension(std::string_view ext) {
+AudioInputFormat format_from_extension(std::string_view ext) {
+    if (ext == ".wav") {
+        return AudioInputFormat::Wav;
+    }
     if (ext == ".mp3" || ext == ".mpa" || ext == ".mpeg") {
-        return EncodedAudioFormat::Mp3;
+        return AudioInputFormat::Mp3;
+    }
+    if (ext == ".flac") {
+        return AudioInputFormat::Flac;
     }
     if (ext == ".ogg" || ext == ".opus" || ext == ".oga") {
-        return EncodedAudioFormat::OggOpus;
+        return AudioInputFormat::OggOpus;
     }
-    if (ext == ".webm" || ext == ".weba") return EncodedAudioFormat::WebmOpus;
-    if (ext == ".flac") {
-        return EncodedAudioFormat::Flac;
+    if (ext == ".webm" || ext == ".weba") {
+        return AudioInputFormat::WebmOpus;
     }
-    return EncodedAudioFormat::Unknown;
+    if (ext == ".m4a" || ext == ".mp4" || ext == ".mov" || ext == ".3gp" || ext == ".3g2") {
+        return AudioInputFormat::Mp4;
+    }
+    if (ext == ".aac") {
+        return AudioInputFormat::AacAdts;
+    }
+    if (ext == ".aiff" || ext == ".aif" || ext == ".aifc") {
+        return AudioInputFormat::Aiff;
+    }
+    if (ext == ".caf") {
+        return AudioInputFormat::Caff;
+    }
+    if (ext == ".amr") {
+        return AudioInputFormat::Amr;
+    }
+    if (ext == ".mkv" || ext == ".mka") {
+        return AudioInputFormat::Matroska;
+    }
+    return AudioInputFormat::Unknown;
 }
 
-EncodedAudioFormat sniff_format(std::string_view data) {
-    const auto * bytes = reinterpret_cast<const uint8_t *>(data.data());
-    if (data.substr(0, 4) == "\x1a\x45\xdf\xa3" && nestegg_sniff_webm(bytes, data.size()) == 1) {
-        return EncodedAudioFormat::WebmOpus;
+AudioInputFormat sniff_format(std::string_view data) {
+    const auto matches = [&data](size_t offset, std::string_view magic) {
+        return data.size() >= offset && data.substr(offset, magic.size()) == magic;
+    };
+    if ((matches(0, "RIFF") || matches(0, "RF64")) && matches(8, "WAVE")) {
+        return AudioInputFormat::Wav;
     }
-    if (data.substr(0, 4) == "OggS" && op_test(nullptr, bytes, data.size()) == 0) {
-        return EncodedAudioFormat::OggOpus;
+    if (matches(0, "fLaC")) {
+        return AudioInputFormat::Flac;
     }
-    if (data.size() >= 4 && bytes[0] == 'f' && bytes[1] == 'L' && bytes[2] == 'a' && bytes[3] == 'C') {
-        return EncodedAudioFormat::Flac;
+    if (matches(0, "OggS")) {
+        const auto * bytes = reinterpret_cast<const uint8_t *>(data.data());
+        if (op_test(nullptr, bytes, data.size()) == 0) {
+            return AudioInputFormat::OggOpus;
+        }
+        if (data.find("vorbis") != std::string_view::npos) {
+            return AudioInputFormat::OggVorbis;
+        }
+        return AudioInputFormat::OggOther;
     }
-    if (data.size() >= 3 && bytes[0] == 'I' && bytes[1] == 'D' && bytes[2] == '3') {
-        return EncodedAudioFormat::Mp3;
+    if (matches(0, "\x1a\x45\xdf\xa3")) {
+        const auto * bytes = reinterpret_cast<const uint8_t *>(data.data());
+        if (nestegg_sniff_webm(bytes, data.size()) == 1) {
+            return AudioInputFormat::WebmOpus;
+        }
+        if (nestegg_sniff_mkv(bytes, data.size()) == 1) {
+            return AudioInputFormat::Matroska;
+        }
+        return AudioInputFormat::Unknown;
     }
-    if (data.size() >= 2 && bytes[0] == 0xff && (bytes[1] & 0xe0u) == 0xe0u) {
-        return EncodedAudioFormat::Mp3;
+    if (matches(4, "ftyp")) {
+        return AudioInputFormat::Mp4;
     }
-    return EncodedAudioFormat::Unknown;
+    if (data.size() >= 2) {
+        const auto b0 = static_cast<uint8_t>(data[0]);
+        const auto b1 = static_cast<uint8_t>(data[1]);
+        // ADTS AAC shares the 0xFF sync prefix with MPEG audio, so test it first.
+        if (b0 == 0xff && (b1 & 0xf6u) == 0xf0u) {
+            return AudioInputFormat::AacAdts;
+        }
+    }
+    if (matches(0, "ID3")) {
+        return AudioInputFormat::Mp3;
+    }
+    if (data.size() >= 2) {
+        const auto b0 = static_cast<uint8_t>(data[0]);
+        const auto b1 = static_cast<uint8_t>(data[1]);
+        if (b0 == 0xff && (b1 & 0xe0u) == 0xe0u && (b1 & 0x06u) != 0 && (b1 & 0x18u) != 0x08u) {
+            return AudioInputFormat::Mp3;
+        }
+    }
+    if (matches(0, "FORM") && (matches(8, "AIFF") || matches(8, "AIFC"))) {
+        return AudioInputFormat::Aiff;
+    }
+    if (matches(0, "caff")) {
+        return AudioInputFormat::Caff;
+    }
+    if (matches(0, "#!AMR")) {
+        return AudioInputFormat::Amr;
+    }
+    return AudioInputFormat::Unknown;
 }
 
-EncodedAudioFormat sniff_format(const std::vector<uint8_t> & data) {
+AudioInputFormat sniff_format(const std::vector<uint8_t> & data) {
+    if (data.empty()) {
+        return AudioInputFormat::Unknown;
+    }
     const auto * bytes = reinterpret_cast<const char *>(data.data());
     return sniff_format(std::string_view(bytes, data.size()));
 }
 
-ma_encoding_format miniaudio_encoding_format(EncodedAudioFormat format) {
+ma_encoding_format miniaudio_encoding_format(AudioInputFormat format) {
     switch (format) {
-        case EncodedAudioFormat::Mp3:
+        case AudioInputFormat::Mp3:
             return ma_encoding_format_mp3;
-        case EncodedAudioFormat::Flac:
+        case AudioInputFormat::Flac:
             return ma_encoding_format_flac;
-        case EncodedAudioFormat::WebmOpus:
-        case EncodedAudioFormat::OggOpus:
-        case EncodedAudioFormat::Unknown:
+        default:
             break;
     }
-    throw std::runtime_error("unsupported encoded audio input format");
+    throw InvalidRequestError("unsupported encoded audio input format");
 }
 
-std::string format_name(EncodedAudioFormat format) {
+std::string format_name(AudioInputFormat format) {
     switch (format) {
-        case EncodedAudioFormat::Mp3:
+        case AudioInputFormat::Wav:
+            return "WAV";
+        case AudioInputFormat::Mp3:
             return "MP3";
-        case EncodedAudioFormat::Flac:
+        case AudioInputFormat::Flac:
             return "FLAC";
-        case EncodedAudioFormat::OggOpus:
+        case AudioInputFormat::OggOpus:
             return "Ogg/Opus";
-        case EncodedAudioFormat::WebmOpus:
+        case AudioInputFormat::WebmOpus:
             return "WebM/Opus";
-        case EncodedAudioFormat::Unknown:
+        case AudioInputFormat::OggVorbis:
+            return "Ogg/Vorbis";
+        case AudioInputFormat::OggOther:
+            return "Ogg";
+        case AudioInputFormat::Matroska:
+            return "Matroska";
+        case AudioInputFormat::Mp4:
+            return "MP4/M4A/MOV (AAC)";
+        case AudioInputFormat::AacAdts:
+            return "AAC (ADTS)";
+        case AudioInputFormat::Aiff:
+            return "AIFF";
+        case AudioInputFormat::Caff:
+            return "CAF";
+        case AudioInputFormat::Amr:
+            return "AMR";
+        case AudioInputFormat::Unknown:
             break;
     }
     return "audio";
 }
 
+HttpResponse unsupported_format_response(AudioInputFormat format) {
+    if (format == AudioInputFormat::Unknown) {
+        return error_response(
+            400,
+            "unrecognized audio input format; supported input formats are WAV, MP3, FLAC, Ogg/Opus and WebM/Opus",
+            "invalid_request_error");
+    }
+    return error_response(
+        400,
+        "unsupported audio input format: " + format_name(format) +
+            "; supported input formats are WAV, MP3, FLAC, Ogg/Opus and WebM/Opus",
+        "invalid_request_error");
+}
+
 std::vector<uint8_t> read_file_bytes(const std::filesystem::path & path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) {
-        throw std::runtime_error("could not open encoded audio input: " + path.string());
+        throw InvalidRequestError("could not open encoded audio input: " + path.string());
     }
     input.seekg(0, std::ios::end);
     const auto size = input.tellg();
     if (size < 0) {
-        throw std::runtime_error("failed to size encoded audio input: " + path.string());
+        throw InvalidRequestError("failed to size encoded audio input: " + path.string());
     }
     input.seekg(0, std::ios::beg);
     std::vector<uint8_t> data(static_cast<size_t>(size));
     if (!data.empty()) {
         input.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(data.size()));
         if (!input) {
-            throw std::runtime_error("failed to read encoded audio input: " + path.string());
+            throw InvalidRequestError("failed to read encoded audio input: " + path.string());
         }
     }
     return data;
 }
 
+std::vector<uint8_t> read_file_prefix(const std::filesystem::path & path, size_t limit) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        throw InvalidRequestError("could not open audio input: " + path.string());
+    }
+    std::vector<uint8_t> data(limit);
+    input.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(limit));
+    if (input.bad()) {
+        throw InvalidRequestError("failed to read audio input: " + path.string());
+    }
+    data.resize(static_cast<size_t>(input.gcount()));
+    return data;
+}
+
 class MiniaudioDecoder {
 public:
-    MiniaudioDecoder(std::string_view label, std::string_view data, EncodedAudioFormat format) {
+    MiniaudioDecoder(std::string_view label, std::string_view data, AudioInputFormat format) {
         auto config = ma_decoder_config_init(ma_format_f32, 0, 0);
         config.encodingFormat = miniaudio_encoding_format(format);
         const auto result = ma_decoder_init_memory(data.data(), data.size(), &config, &decoder_);
         if (result != MA_SUCCESS) {
-            throw std::runtime_error("failed to decode " + format_name(format) + " input: " + std::string(label));
+            throw InvalidRequestError("failed to decode " + format_name(format) + " input: " + std::string(label));
         }
         initialized_ = true;
     }
@@ -316,13 +484,13 @@ engine::audio::WavData decode_webm_opus(std::string_view label, std::string_view
 engine::audio::WavData decode_encoded_audio(
     std::string_view label,
     std::string_view data,
-    EncodedAudioFormat format) {
-    if (format == EncodedAudioFormat::WebmOpus) return decode_webm_opus(label, data);
-    if (format == EncodedAudioFormat::OggOpus) {
+    AudioInputFormat format) {
+    if (format == AudioInputFormat::WebmOpus) return decode_webm_opus(label, data);
+    if (format == AudioInputFormat::OggOpus) {
         return decode_ogg_opus(label, data);
     }
     if (data.empty()) {
-        throw std::runtime_error("empty " + format_name(format) + " input: " + std::string(label));
+        throw InvalidRequestError("empty " + format_name(format) + " input: " + std::string(label));
     }
 
     MiniaudioDecoder decoder(label, data, format);
@@ -331,10 +499,10 @@ engine::audio::WavData decode_encoded_audio(
     ma_uint32 channels = 0;
     ma_uint32 sample_rate = 0;
     if (ma_decoder_get_data_format(decoder.get(), &sample_format, &channels, &sample_rate, nullptr, 0) != MA_SUCCESS) {
-        throw std::runtime_error("failed to read " + format_name(format) + " input format: " + std::string(label));
+        throw InvalidRequestError("failed to read " + format_name(format) + " input format: " + std::string(label));
     }
     if (sample_format != ma_format_f32 || channels == 0 || sample_rate == 0) {
-        throw std::runtime_error("invalid decoded " + format_name(format) + " input format: " + std::string(label));
+        throw InvalidRequestError("invalid decoded " + format_name(format) + " input format: " + std::string(label));
     }
 
     std::vector<float> samples;
@@ -352,14 +520,14 @@ engine::audio::WavData decode_encoded_audio(
             break;
         }
         if (result != MA_SUCCESS) {
-            throw std::runtime_error("failed while decoding " + format_name(format) + " input: " + std::string(label));
+            throw InvalidRequestError("failed while decoding " + format_name(format) + " input: " + std::string(label));
         }
         if (frames_read == 0) {
             break;
         }
     }
     if (samples.empty()) {
-        throw std::runtime_error("decoded " + format_name(format) + " input is empty: " + std::string(label));
+        throw InvalidRequestError("decoded " + format_name(format) + " input is empty: " + std::string(label));
     }
 
     engine::audio::WavData audio;
@@ -372,7 +540,7 @@ engine::audio::WavData decode_encoded_audio(
 engine::audio::WavData decode_encoded_audio(
     std::string_view label,
     const std::vector<uint8_t> & data,
-    EncodedAudioFormat format) {
+    AudioInputFormat format) {
     const auto * bytes = reinterpret_cast<const char *>(data.data());
     return decode_encoded_audio(label, std::string_view(bytes, data.size()), format);
 }
@@ -391,43 +559,48 @@ std::filesystem::path write_temp_wav(
     return path;
 }
 
-std::optional<std::filesystem::path> convert_path_if_encoded_audio(
-    ServerFrontendContext & context,
-    const std::filesystem::path & request_path) {
-    const auto path = context.resolve_request_path(request_path);
-    const auto ext = lower_extension(path);
-    if (ext == ".wav") {
-        return std::nullopt;
-    }
-    auto format = format_from_extension(ext);
-    if (format == EncodedAudioFormat::Unknown && !ext.empty()) {
-        return std::nullopt;
-    }
+struct PathConversion {
+    std::optional<std::filesystem::path> wav_path;
+    bool reject = false;
+    AudioInputFormat rejected_format = AudioInputFormat::Unknown;
+};
 
-    const auto bytes = read_file_bytes(path);
-    if (format == EncodedAudioFormat::Unknown) {
-        format = sniff_format(bytes);
-        if (format == EncodedAudioFormat::Unknown) {
-            return std::nullopt;
-        }
+PathConversion convert_path_if_encoded_audio(
+    ServerFrontendContext & context,
+    const std::filesystem::path & request_path,
+    bool reject_unsupported) {
+    const auto path = context.resolve_request_path(request_path);
+    const auto prefix = read_file_prefix(path, sniff_prefix_bytes);
+    auto format = sniff_format(prefix);
+    if (format == AudioInputFormat::Unknown) {
+        format = format_from_extension(lower_extension(path));
     }
+    if (format == AudioInputFormat::Wav) {
+        return {};
+    }
+    if (!is_decodable(format)) {
+        if (!reject_unsupported) {
+            return {};
+        }
+        return {std::nullopt, true, format};
+    }
+    const auto bytes = read_file_bytes(path);
     const auto decoded = decode_encoded_audio(path.string(), bytes, format);
-    return write_temp_wav(context, path.filename().string(), decoded);
+    return {write_temp_wav(context, path.filename().string(), decoded), false, AudioInputFormat::Unknown};
 }
 
-EncodedAudioFormat upload_format(const MultipartPart & part) {
-    const auto ext = lower_extension(part.filename);
-    if (ext == ".wav") {
-        return EncodedAudioFormat::Unknown;
-    }
-    const auto format = format_from_extension(ext);
-    if (format != EncodedAudioFormat::Unknown) {
+AudioInputFormat upload_format(const MultipartPart & part) {
+    const auto format = sniff_format(part.data);
+    if (format != AudioInputFormat::Unknown) {
         return format;
     }
-    return ext.empty() ? sniff_format(part.data) : EncodedAudioFormat::Unknown;
+    return format_from_extension(lower_extension(part.filename));
 }
 
-bool rewrite_json_transcription(ServerFrontendContext & context, ServerFrontendRequest & request) {
+bool rewrite_json_transcription(
+    ServerFrontendContext & context,
+    ServerFrontendRequest & request,
+    bool reject_unsupported) {
     if (!frontends::is_json_request(request.request)) {
         return false;
     }
@@ -453,17 +626,25 @@ bool rewrite_json_transcription(ServerFrontendContext & context, ServerFrontendR
         return false;
     }
 
-    const auto converted = convert_path_if_encoded_audio(context, fields.at(audio_key).as_string());
-    if (!converted.has_value()) {
+    const auto converted = convert_path_if_encoded_audio(
+        context, fields.at(audio_key).as_string(), reject_unsupported);
+    if (converted.reject) {
+        request.response = unsupported_format_response(converted.rejected_format);
+        return true;
+    }
+    if (!converted.wav_path.has_value()) {
         return false;
     }
 
-    fields[audio_key] = Value::make_string(converted->string());
+    fields[audio_key] = Value::make_string(converted.wav_path->string());
     request.request = frontends::json_forward_request(request.request, std::move(fields));
     return true;
 }
 
-bool rewrite_multipart_transcription(ServerFrontendContext & context, ServerFrontendRequest & request) {
+bool rewrite_multipart_transcription(
+    ServerFrontendContext & context,
+    ServerFrontendRequest & request,
+    bool reject_unsupported) {
     std::string content_type;
     if (const auto it = request.request.headers.find("content-type"); it != request.request.headers.end()) {
         content_type = it->second;
@@ -528,12 +709,19 @@ bool rewrite_multipart_transcription(ServerFrontendContext & context, ServerFron
     }
 
     const auto format = upload_format(*file_part);
-    if (format == EncodedAudioFormat::Unknown) {
+    if (format == AudioInputFormat::Wav) {
+        return false;
+    }
+    if (!is_decodable(format)) {
         if (engine::debug::log_enabled()) {
             engine::debug::log_message(
-                "[MP3_FRONTEND_DEBUG] audio_decode.multipart.unknown_format filename=" +
-                (file_part->filename.empty() ? std::string("<none>") : file_part->filename) +
+                "[MP3_FRONTEND_DEBUG] audio_decode.multipart.unsupported_format format=" + format_name(format) +
+                " filename=" + (file_part->filename.empty() ? std::string("<none>") : file_part->filename) +
                 " bytes=" + std::to_string(file_part->data.size()));
+        }
+        if (reject_unsupported) {
+            request.response = unsupported_format_response(format);
+            return true;
         }
         return false;
     }
@@ -546,7 +734,7 @@ bool rewrite_multipart_transcription(ServerFrontendContext & context, ServerFron
         throw std::runtime_error("multipart transcription request requires a 'model' field");
     }
     if (file_part->data.empty()) {
-        throw std::runtime_error("multipart transcription request requires a non-empty 'file' field");
+        throw InvalidRequestError("multipart transcription request requires a non-empty 'file' field");
     }
 
     const auto decoded = decode_encoded_audio(
@@ -576,6 +764,8 @@ bool rewrite_multipart_transcription(ServerFrontendContext & context, ServerFron
 
 class AudioDecodeModule final : public ServerFrontendModule {
 public:
+    AudioDecodeModule() : reject_unsupported_(parse_reject_unsupported_env()) {}
+
     std::string_view name() const override { return "audio_decode"; }
 
     std::optional<FrontendPreContract> pre_contract() const override {
@@ -591,11 +781,14 @@ public:
         if (request.request.method != "POST" || request.request.path != "/v1/audio/transcriptions") {
             return;
         }
-        if (rewrite_json_transcription(context, request)) {
+        if (rewrite_json_transcription(context, request, reject_unsupported_)) {
             return;
         }
-        (void) rewrite_multipart_transcription(context, request);
+        (void) rewrite_multipart_transcription(context, request, reject_unsupported_);
     }
+
+private:
+    bool reject_unsupported_ = false;
 };
 
 std::unique_ptr<ServerFrontendModule> make_audio_decode_module() {
